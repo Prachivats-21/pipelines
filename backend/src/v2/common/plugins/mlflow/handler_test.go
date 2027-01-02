@@ -1966,3 +1966,135 @@ func TestOnTaskStart_UnknownRetryGeneration_EmptyRunIDReturnsError(t *testing.T)
 		})
 	}
 }
+
+// TestOnTaskStart_ExitBeforePersist_FreshHandlerRecoversAndManualRetryIsolates
+// simulates the exact #16733 failure window where MLflow commits R1, the first
+// driver invocation is discarded before KFP persists plugins.mlflow.run_id, and
+// a fresh driver invocation reconstructs the same task identity from persisted
+// state:
+//   - Same generation (0) recovers R1 without issuing a second create.
+//   - Manual retry (generation 1) creates a distinct nested run R2.
+//   - Replaying either generation recovers its own run (no cross-generation mix-up).
+func TestOnTaskStart_ExitBeforePersist_FreshHandlerRecoversAndManualRetryIsolates(t *testing.T) {
+	cleanup := setupSAToken(t)
+	defer cleanup()
+
+	type storedRun struct {
+		runID  string
+		status string
+		tags   map[string]string
+	}
+	var (
+		mu          sync.Mutex
+		runs        []storedRun
+		createCalls int
+		searchCalls int
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/2.0/mlflow/runs/search":
+			var req struct {
+				Filter string `json:"filter"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			searchCalls++
+			var matched []map[string]interface{}
+			for _, run := range runs {
+				parentID := run.tags[commonmlflow.ParentRunTagKey]
+				logicalKey := run.tags[commonmlflow.TaskLogicalKeyTagKey]
+				if parentID != "" && logicalKey != "" &&
+					strings.Contains(req.Filter, fmt.Sprintf("tags.`%s` = '%s'", commonmlflow.ParentRunTagKey, parentID)) &&
+					strings.Contains(req.Filter, fmt.Sprintf("tags.`%s` = '%s'", commonmlflow.TaskLogicalKeyTagKey, logicalKey)) {
+					matched = append(matched, map[string]interface{}{
+						"info": map[string]interface{}{"run_id": run.runID, "status": run.status},
+					})
+				}
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"runs": matched})
+		case "/api/2.0/mlflow/runs/create":
+			var req struct {
+				Tags []struct {
+					Key   string `json:"key"`
+					Value string `json:"value"`
+				} `json:"tags"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			tags := make(map[string]string, len(req.Tags))
+			for _, tg := range req.Tags {
+				tags[tg.Key] = tg.Value
+			}
+			mu.Lock()
+			createCalls++
+			id := fmt.Sprintf("nested-R%d", createCalls)
+			runs = append(runs, storedRun{runID: id, status: "RUNNING", tags: tags})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"run": map[string]interface{}{"info": map[string]interface{}{"run_id": id, "status": "RUNNING"}},
+			})
+		default:
+			http.Error(w, "unexpected path", http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	iter := int64(0)
+	gen0 := retryGeneration(0)
+	gen1 := retryGeneration(1)
+
+	persistedTask := func(gen *int64) *plugins.TaskInfo {
+		return &plugins.TaskInfo{
+			Name:                  "train",
+			RunID:                 "kfp-run-1",
+			ParentTaskID:          "parent-task-1",
+			ScopePath:             "root.train",
+			TaskType:              apiV2.PipelineTask_RUNTIME,
+			DriverType:            "CONTAINER",
+			DriverRetryGeneration: gen,
+			IterationIndex:        &iter,
+		}
+	}
+
+	// 1. First driver commits nested-R1, then exits before KFP persists the run ID.
+	firstDriver := newTestMLflowHandler(t, server.URL, "5s")
+	res1, err := firstDriver.OnTaskStart(context.Background(), persistedTask(gen0))
+	require.NoError(t, err)
+	assert.Equal(t, "nested-R1", res1.(*MLflowStartResult).RunID)
+	// Discard firstDriver without persisting res1 into TaskStore/CustomProperties.
+	_ = firstDriver
+
+	// 2. Fresh driver replays with only persisted task identity and generation 0.
+	replayDriver := newTestMLflowHandler(t, server.URL, "5s")
+	resReplay, err := replayDriver.OnTaskStart(context.Background(), persistedTask(gen0))
+	require.NoError(t, err)
+	assert.Equal(t, "nested-R1", resReplay.(*MLflowStartResult).RunID)
+
+	mu.Lock()
+	assert.Equal(t, 1, createCalls, "fresh driver replay must not issue a second MLflow create")
+	assert.Equal(t, 2, searchCalls, "expected pre-create search for both invocations")
+	mu.Unlock()
+
+	// 3. Manual retry advances generation to 1 and creates a distinct run nested-R2.
+	manualRetryDriver := newTestMLflowHandler(t, server.URL, "5s")
+	resManual, err := manualRetryDriver.OnTaskStart(context.Background(), persistedTask(gen1))
+	require.NoError(t, err)
+	assert.Equal(t, "nested-R2", resManual.(*MLflowStartResult).RunID)
+
+	// 4. Replaying each generation recovers its own run with no additional creates.
+	recheckGen0 := newTestMLflowHandler(t, server.URL, "5s")
+	resRecheck0, err := recheckGen0.OnTaskStart(context.Background(), persistedTask(gen0))
+	require.NoError(t, err)
+	assert.Equal(t, "nested-R1", resRecheck0.(*MLflowStartResult).RunID)
+
+	recheckGen1 := newTestMLflowHandler(t, server.URL, "5s")
+	resRecheck1, err := recheckGen1.OnTaskStart(context.Background(), persistedTask(gen1))
+	require.NoError(t, err)
+	assert.Equal(t, "nested-R2", resRecheck1.(*MLflowStartResult).RunID)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, createCalls)
+}
